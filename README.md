@@ -1,5 +1,5 @@
 **Paper:preprint** [10.5281/zenodo.22976935](https://doi.org/10.5281/zenodo.22976935)
-**Status:** Under review at 2026 IEEE ICOSST (Paper ID 76).
+**Status:** Accepted at 2026 IEEE ICOSST (Paper ID 76); camera-ready in preparation.
 ## Statement of Need
 
 Raft-based distributed key-value stores can lose leadership when local
@@ -369,7 +369,7 @@ A node that steps down because of storage degradation can become eligible for le
 | Unit tests | Available |
 | Chaos durability test | 4/4 successful runs |
 | Paper | Draft |
-| Leader-only degradation experiment | Not yet completed |
+| Leader-only degradation experiment | Complete (48 sweep + 2 recovery logs) |
 | Multi-machine evaluation | Not yet completed |
 | Formal correctness argument | Not yet completed |
 
@@ -379,8 +379,7 @@ If you use this implementation or build upon this work, please cite:
 
 ```bibtex
 @misc{khan2026stepdown,
-  author = {Salman Khan},
-  coauthor = {Zahid Hassan},
+  author = {Salman Khan and Zahid Hassan},
   title  = {Storage-Triggered Leader Step-Down in a Raft-Based Key-Value Store},
   year   = {2026},
   note   = {Preprint}

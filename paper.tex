@@ -31,23 +31,25 @@ zhassan.official1@gmail.com
 \maketitle
 
 \begin{abstract}
-Local storage degradation can delay a Raft leader sufficiently to miss
-heartbeats and lose leadership, a phenomenon that etcd and TiKV document
-operationally. We present a mechanism that couples an LSM-tree storage
-engine to a Raft state machine through a single atomic storage-health
-signal. When an exponentially weighted moving average of SSTable flush
-latency crosses a threshold, the storage engine publishes a one-bit
-degradation event. The Raft tick thread consumes that event on its next
-iteration and executes a leader step-down under the same mutex that
-guards every other Raft transition. We evaluate the mechanism on a
-3-node localhost cluster under injected fsync latency. Under 100--500\,ms
-of injected latency, the tripwire preserves 15--40\% of warmup
-throughput for the duration of the fault, while an otherwise identical
-cluster without the tripwire drops to 0.1--5\%. The tripwire fires
-118--267\,ms before Raft's natural election timeout in every trial where
-it fires; at 500\,ms it fires in two of three trials. A separate SIGKILL
-experiment confirms zero loss of acknowledged writes across four
-independent mid-compaction fault injections.
+Local storage degradation can stall a Raft leader's commit path while
+leaving its process alive and responsive to heartbeats, creating a stuck
+cluster that binary failure detectors cannot resolve. We present a
+mechanism that couples an LSM-tree storage engine to a Raft state
+machine through a single atomic storage-health signal. When an
+exponentially weighted moving average of SSTable flush latency crosses
+a threshold, the storage engine publishes a one-bit degradation event.
+The Raft tick thread consumes that event on its next iteration and
+executes a leader step-down under the same mutex that guards every
+other Raft transition, converting an unresponsive commit stall into a
+proactive handover to a healthy follower. We evaluate the mechanism on a
+3-node localhost cluster under injected fsync latency on the leader.
+Under 100--500\,ms of injected latency, the tripwire preserves 15--40\%
+of warmup throughput for the duration of the fault, while an otherwise
+identical cluster without the tripwire remains stuck on the degraded
+leader and drops to 0.1--5\%. At 500\,ms the tripwire fires in two of
+three trials. A separate SIGKILL experiment confirms zero loss of
+acknowledged writes across four independent mid-compaction fault
+injections.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -60,11 +62,11 @@ Distributed consensus protocols assume that a leader whose process is
 alive can service its peers within the election timeout. This assumption
 fails when the leader's local storage degrades. A leader whose fsync
 latency has grown from a healthy 1--5\,ms to 100\,ms or more will still
-respond to RPCs, still accept client writes, and still appear healthy to
-any binary failure detector, but it cannot commit entries fast enough to
-send timely heartbeats. Followers interpret the silence as failure and
-start elections. The cluster spends its budget on election traffic
-instead of useful work.
+respond to RPCs and accept client writes, appearing healthy to binary
+failure detectors. Depending on whether heartbeats block on disk I/O,
+the cluster either thrashes on election timeouts or---when heartbeats
+remain decoupled from durable fsync---stays stuck on a degraded leader
+whose commit throughput has collapsed.
 
 This is a specific form of what has been characterized as a
 \emph{Gray Failure}~\cite{gray_failures}: the component is neither fully
@@ -91,8 +93,8 @@ consensus problem.
 We ask a narrower question. Given that the storage engine knows its own
 health, and that Raft leadership transfer is a documented protocol
 extension~\cite{raft_dissertation,hashicorp_raft}, can the storage
-layer signal the consensus layer to step down \emph{before} degradation
-manifests as an election timeout? We do not propose a new consensus
+layer signal the consensus layer to step down \emph{before} storage
+degradation stalls the cluster or triggers election timeouts? We do not propose a new consensus
 mechanism. We present an implementation pattern for integrating a
 storage-health signal into a Raft event loop, and we measure the
 conditions under which it helps.
@@ -111,9 +113,12 @@ Our contributions are:
     atomic flag and the Raft tick thread consumes it on its next
     iteration.
     \item An \textbf{empirical evaluation} on a 3-node localhost cluster
-    under injected fsync latency of 0--500\,ms, showing the conditions
-    under which the tripwire helps, the conditions under which it does
-    not fire, and its effect on absolute throughput.
+    under asymmetric, leader-localized injected fsync latency of
+    0--500\,ms on a shared host, showing when the tripwire triggers
+    handover, when write-volume gating prevents it from firing, and its
+    effect on absolute throughput. Because the degraded leader remains
+    heartbeat-responsive, tuning Raft's election timeout cannot resolve
+    this failure mode.
     \item A \textbf{durability study} confirming zero loss of
     acknowledged writes across four independent SIGKILL fault injections
     of the leader mid-compaction.
@@ -123,53 +128,36 @@ Our contributions are:
 
 \subsection{Consensus and Replication}
 
-Raft~\cite{raft} was designed as a more understandable alternative to
-Paxos~\cite{lamport_paxos,lamport_part_time}. Its core safety
-properties---at most one leader per term, leader completeness, log
-matching, and state-machine safety---are unaffected by local resource
-degradation as long as the process can service its network peers.
-Production deployments of consensus protocols, from
-Chubby~\cite{chandra_paxos_live} through to Spanner~\cite{corbett_spanner},
-TiDB~\cite{huang_tidb}, and CockroachDB~\cite{cockroachdb_taft}, all rely
-on this assumption.
-
-Work on alternative consensus designs such as EPaxos~\cite{moraru_epaxos}
-and Paxos Made Transparent~\cite{mao_paxos_transparent} has focused on
-reducing coordination cost rather than on local resource failure. Our
-work is orthogonal: it does not change the protocol, only the conditions
-under which a leader is willing to remain a leader.
+Raft~\cite{raft} provides a crash-fault-tolerant replicated state machine
+whose core safety invariants---at most one leader per term, leader
+completeness, log matching, and state-machine safety---do not depend on
+local storage speed so long as peers remain reachable. Production
+deployments from Chubby~\cite{chandra_paxos_live} and
+Spanner~\cite{corbett_spanner} to TiDB~\cite{huang_tidb} and
+CockroachDB~\cite{cockroachdb_taft} rely on this separation, whereas
+consensus extensions such as EPaxos~\cite{moraru_epaxos} focus on
+reducing coordination cost rather than tolerating local resource
+degradation. Our work is orthogonal: it leaves the consensus protocol
+intact and alters only when a leader voluntarily relinquishes leadership.
 
 \subsection{LSM-Tree Storage Engines}
 
-The LSM-tree~\cite{lsm} introduced the leveled compaction strategy
-underlying RocksDB~\cite{dong_rocksdb}, LevelDB, and
-Cassandra~\cite{lakshman_cassandra}. Modern variants
-include bLSM~\cite{sears_blsm}, Monkey~\cite{dayan_monkey},
-Dostoevsky~\cite{dayan_dostoevsky}, and
-PebblesDB~\cite{raju_pebblesdb}. Production deployments at
-Facebook have been documented extensively~\cite{matsunobu_myrocks,
-cao_rocksdb_workload}, and a comprehensive survey of LSM-based
-techniques is available~\cite{luo_lsm_survey}. LSM-trees are also used
-at massive scale in Bigtable~\cite{chang_bigtable} and
-Dynamo~\cite{decandia_dynamo}.
-
-The interaction between compaction and foreground latency is a known
-weak point. Compaction policies trade read amplification, write
-amplification, and space amplification against each other, and the
-choice of policy directly affects the frequency and depth of storage
-stalls. Our work does not propose a new compaction policy; it detects
-the effect of an existing policy's worst case and reacts at the
-consensus layer.
+LSM-trees~\cite{lsm} batch writes in an in-memory MemTable, flush sorted
+SSTables to disk, and merge files via background compaction in engines
+such as RocksDB~\cite{dong_rocksdb}, Cassandra~\cite{lakshman_cassandra},
+Bigtable~\cite{chang_bigtable}, and Dynamo~\cite{decandia_dynamo}.
+Compaction policies trade read, write, and space amplification against
+foreground stalls~\cite{luo_lsm_survey}. Rather than proposing a new
+compaction policy, our prototype monitors flush stalls at the storage
+boundary and reacts at the consensus layer.
 
 \subsection{Tail Latency and Stability}
 
-Tail latency in distributed storage systems is well
-studied~\cite{dean_tail,li_tales_tail,hao_tail}. Variance in single-node
-latency frequently dominates cluster-level tail behavior, and network
-anomalies documented by practitioners~\cite{bailis_network} compound
-the problem. Our tripwire targets exactly this class of problem at the
-node level: it treats a node's own storage tail latency as a signal that
-its eligibility for leadership has changed.
+Single-node storage tail latency frequently dominates cluster-level tail
+behavior~\cite{dean_tail,hao_tail}, compounded by network
+anomalies~\cite{bailis_network}. Our tripwire treats a node's own
+storage tail latency as a signal that its leadership eligibility has
+changed.
 
 \section{System Architecture}
 
@@ -323,19 +311,22 @@ and tears it down before the next.
 
 The workload is a closed-loop client issuing sequential \texttt{SET}
 requests with 16 concurrent writer threads, keys of the form
-\texttt{k<N>} and values of a fixed small size. Warmup throughput is
-approximately 1{,}000 writes per second. A separate measurement mode
-(\texttt{READ\_LOCAL}) bypasses the leader check and reads a key from a
-node's local state machine directly; this is used only to verify
-catch-up after a restart.
+\texttt{k<N>} and values of a fixed small size. Warmup throughput ranges
+from 363 to 642 writes per second (median 460.5\,wps) across the 48
+sweep logs. A separate measurement mode (\texttt{READ\_LOCAL}) bypasses
+the leader check and reads a key from a node's local state machine
+directly; this is used only to verify catch-up after a restart.
 
-Fault injection uses a sleeping interval controlled by a global
-configuration flag. When active, both the SSTable flush path and the
-WAL fsync path sleep for a fixed number of milliseconds before
-proceeding. The fault is activated at runtime by sending
-\texttt{SIGUSR1} to the current leader; the timeline figures are drawn
-from the leader's own logs, timestamped against the moment
-\texttt{SIGUSR1} was sent.
+Fault injection uses a per-process sleeping interval configured
+identically on all three processes at startup via
+\texttt{--fault\_inject\_flush\_latency\_ms}. However,
+\texttt{fault\_inject\_active} defaults to \texttt{false} and is enabled
+at runtime by sending \texttt{SIGUSR1} only to the current leader. When
+active, both the SSTable flush path and the WAL fsync path sleep for
+the configured interval before proceeding. The evaluation therefore
+measures asymmetric, leader-localized degradation; all three processes
+still share localhost CPU and I/O scheduling, and timeline figures are
+drawn from cluster logs relative to the \texttt{SIGUSR1} timestamp.
 
 We report medians over three trials. Three trials are not enough to
 characterize a stochastic system, and we treat the numbers below as a
@@ -364,22 +355,26 @@ catastrophic leader loss.
 \centering
 \includegraphics[width=0.48\textwidth]{figures/fig1_tripwire_sweep.pdf}
 \caption{Absolute throughput (fraction of warmup) under injected fsync
-latency. Each point is the median of three trials; shaded band spans the
-min--max range. The mechanism is not intended to fire below 30\,ms.}
+latency on the leader. Each point is the median of three trials; shaded
+band spans the min--max range. The mechanism is not intended to fire
+below 30\,ms.}
 \label{fig:sweep}
 \end{figure}
 
 We inject fsync latency by sleeping for a fixed interval before every
-SSTable flush and every WAL fsync. For each latency value we run three
-trials with the tripwire enabled and three with it disabled. The
-tripwire lead is defined as the interval between the tripwire firing and
-the moment the Raft election timer expires on the same node.
+SSTable flush and every WAL fsync on the leader. For each latency value
+we run three trials with the tripwire enabled and three with it
+disabled. The tripwire lead is defined as the interval between the
+tripwire firing on the leader and the moment the first follower's Raft
+election timer expires after step-down stops heartbeats.
 
 \begin{table}[t]
+\begin{minipage}{\columnwidth}
 \centering
-\caption{Throughput under injected fsync latency, as a fraction of
-warmup. Median over three trials. ``Fires'' counts trials in which the
-tripwire activated. Lead is measured only over firing trials.}
+\caption{Throughput under leader-injected fsync latency, as a fraction
+of warmup.\protect\footnotemark[1] Median over three trials. ``Fires''
+counts trials in which the tripwire activated. Lead is measured only
+over firing trials.}
 \label{tab:tripwire}
 \small
 \begin{tabular}{r r r r r}
@@ -388,7 +383,7 @@ tripwire activated. Lead is measured only over firing trials.}
 \midrule
 0~ms   & 0.46 & 0.49 & 0/3 & -- \\
 10~ms  & 0.24 & 0.24 & 0/3 & -- \\
-30~ms  & 0.10 & 0.12 & 1/3 & 229 \\
+30~ms  & 0.10 & 0.12 & 2/3 & 229 \\
 60~ms  & 0.21 & 0.08 & 3/3 & 186 \\
 100~ms & 0.27 & 0.05 & 3/3 & 189 \\
 150~ms & 0.40 & 0.03 & 3/3 & 207 \\
@@ -396,205 +391,194 @@ tripwire activated. Lead is measured only over firing trials.}
 500~ms & 0.15 & 0.001 & 2/3 & 249 \\
 \bottomrule
 \end{tabular}
+\footnotetext[1]{At 0\,ms (no fault injected), both ON (178--192\,wps)
+and OFF (182--190\,wps) drop from the 2\,s warmup (384--478\,wps)
+because (i) followers rewrite and \texttt{fsync} the full WAL ($O(N)$ in
+cumulative log length, with snapshotting disabled below 10{,}000 entries)
+on each replication batch while the leader joins all peer threads, and
+(ii) major SSTable compaction sleeps 5\,s on startup and contends for
+disk I/O during the 10\,s window; the 0.46 vs.\ 0.49 difference is
+warmup-denominator variance, not tripwire overhead. At 10\,ms, a
+sub-threshold 10\,ms fault \emph{is} injected into WAL fsync; the
+4-thread server pool caps in-flight writers at four, and each batch
+stalls until the next 50\,ms tick after \texttt{sendHeartbeats()}
+returns early before durability, bounding throughput to 81--103\,wps
+even though the tripwire never fires.}
+\end{minipage}
 \end{table}
 
 Table~\ref{tab:tripwire} reports the result. Two regimes are visible.
 
-\textbf{Below 30\,ms.} The injected fault is below the tripwire
-threshold. In the 0\,ms and 10\,ms trials the tripwire did not fire, and
-the ON and OFF configurations show similar throughput. This is the
-intended behavior: the mechanism adds no overhead when there is nothing
-to detect.
+\textbf{Below and at 30\,ms.} At 0\,ms and 10\,ms the tripwire never
+fires (0/3); Table~\ref{tab:tripwire}'s footnote details why baseline
+throughput drops in both rows. At 30\,ms, the tripwire fires in two of
+three trials (leads of 209 and 249\,ms, median 229\,ms), but failover
+completes at +10.84\,s and +10.67\,s---after the 10\,s window closes---because
+integer EWMA updates ($\alpha = 0.3$) require roughly nine 30\,ms flushes
+to cross threshold.
 
 \textbf{Above 60\,ms.} The tripwire fires in every trial at 60--250\,ms
-and in two of three trials at 500\,ms. When it fires, the firing
-precedes the Raft election timeout by 118--267\,ms. The absolute
-throughput under ON is 15--40\% of warmup, while the OFF configuration
-drops to 0.1--5\%. The 152$\times$ ratio at 500\,ms reflects a
-denominator that has collapsed to 0.1\% of warmup; the absolute
-throughput of the tripwire configuration at that latency is
-approximately 15\% of warmup. We therefore recommend reading the
-absolute ON column rather than the ratio.
+and in two of three trials at 500\,ms, with a handover lead of
+118--267\,ms before the first follower's election timer expires. Absolute
+throughput under ON is 15--40\% of warmup, whereas OFF stays on the
+degraded leader and drops to 0.1--5\% (with zero post-injection
+elections across all 24 OFF trials). The 152$\times$ ratio at 500\,ms
+reflects an OFF denominator collapsed to 0.1\%; we recommend reading
+the absolute ON column rather than the ratio.
 
-At 500\,ms one trial did not fire. We attribute this to starvation of
-the storage engine's own worker queue: under that much delay, the flush
-that would update the EWMA signal is itself blocked behind earlier
-flushes, and the ten-second measurement window ends before the signal
-crosses threshold. This is a real limitation of the signal at severe
-degradation, and we report it in Section~\ref{sec:threats}.
+At 500\,ms, trial~3 did not fire: WAL fsync stalls collapsed commits to
+8 writes in 10\,s; combined with the warmup remainder of 16 keys, the
+MemTable reached only 24 of the 50 keys required to trigger a flush, so
+no flush sample was ever generated.
+
+\textbf{Signal gating.} The 10\,ms row (tripwire 0/3, throughput
+collapsing to 81--103\,wps) and the 500\,ms trial-3 failure (tripwire
+0/3, no flush generated) are manifestations of the same structural
+defect: the EWMA is gated on write volume producing a MemTable flush.
+Under severe WAL degradation---precisely when proactive handover is most
+needed---commit starvation prevents enough writes from accumulating to
+flush, leaving the tripwire blind; moreover, SSTable flush latency is
+blind to a pure WAL-fsync stall on a separate I/O path. Monitoring
+\texttt{wal\_fsync\_duration\_seconds} directly on the WAL path, as
+recommended by etcd~\cite{etcd_docs}, is the natural fix.
 
 \subsection{Recovery After Fault Removal}
 
-We ran two additional trials in which we cleared the injected fault
-after the tripwire fired and allowed the cluster to run for the
-remainder of the test. Neither trial recovered to full throughput
-within the ten-second window.
+We ran two 15\,s trials (100\,ms and 150\,ms) in which we cleared the
+injected fault on the stepped-down leader via \texttt{SIGUSR2} and
+allowed the cluster to run for the remainder of the test. Overall
+window throughput was 235\,wps (0.235 of the 1{,}004\,wps warmup) and
+229\,wps (0.267 of the 858\,wps warmup).
 
-We attribute this to the serial nature of the leader's heartbeat loop:
-even after the fault is cleared, the new leader's tick thread waits on
-RPCs to the old leader until they complete. Under a partial fault
-(leader-only injection, in which the new leader would be genuinely
-healthy) this behavior would not be expected; under our all-nodes
-injection, the same code path that made the tripwire fire on the
-original leader is still present on the new leader, and the cluster
-remains impaired.
-
-We therefore scope the paper to \emph{throughput preservation during a
-fault}, not recovery after it. Recovery under symmetric fault is a
-design problem we do not solve, and we do not claim that the mechanism
-restores full throughput after degradation clears.
+Failover consumed 4.14\,s and 4.52\,s of the 15\,s window (including a
+multi-term split-vote election at 150\,ms); post-election throughput over
+the remaining 10.86\,s at 100\,ms averaged approximately 325\,wps. The
+residual shortfall relative to initial warmup stems from $O(N)$ full-WAL
+rewrites by followers as the log grows and from heartbeat fan-out
+joining all peer RPC threads. We therefore scope the paper to
+\emph{fault avoidance (throughput preservation during localized leader
+degradation)}, not post-fault throughput restoration.
 
 \section{Threats to Validity}
 \label{sec:threats}
 
-\textbf{All-nodes fault injection.} Our injector degrades fsync latency
-on all three nodes simultaneously. The motivating deployment scenario is
-a single degraded leader with healthy followers, which we do not
-measure. Because all three nodes experience the injected delay, our
-numbers are not a production performance estimate. We report them as a
-controlled measurement of mechanism behavior under a symmetric fault.
+\textbf{Single-leader injection and symmetric-degradation limit.} Only
+the initial leader is activated via \texttt{SIGUSR1}; followers remain
+without injected sleep. Under true concurrent multi-node slow-down,
+local step-down alone cannot help because any successor would likewise
+cross the EWMA threshold and step down. A coordinator-free local signal
+lacks the cluster-wide visibility TiKV's PD scheduler has.
 
-\textbf{Tripwire failure at 500\,ms.} In one of three trials at 500\,ms
-the tripwire did not fire within the ten-second window. The likely cause
-is starvation of the flush queue that would update the EWMA. A longer
-measurement window, a lower threshold, or a signal derived from the WAL
-path rather than the SSTable path may address this. We report it as an
-open limitation.
+\textbf{Comparison against Raft baselines and production systems.} We did
+not experimentally benchmark \texttt{TimeoutNow} leadership transfer or
+shortened election timeouts, nor compare against etcd, TiKV, or
+CockroachDB directly. Analytically, shortening Raft's election timeout
+cannot resolve this failure mode because the leader's 50\,ms heartbeat
+loop keeps resetting follower timers while local durability
+stalls---across all 24 OFF trials (including 250--500\,ms, above our
+150--300\,ms timeout), zero post-injection elections fired.
+\texttt{TimeoutNow} is a handoff primitive rather than a health detector:
+it would still need a storage signal, and it would trade our single
+atomic word for peer-health tracking and catch-up orchestration.
 
-\textbf{No recovery guarantee.} The mechanism is a fault-avoidance
-mechanism, not a fault-recovery mechanism. Once storage degradation
-clears, the system does not automatically return to the pre-fault
-performance state within the ten-second window we tested.
+\textbf{Signal circularity, write-volume gating, and path correlation.}
+Because the injector sleeps in both the WAL fsync loop and the SSTable
+flush worker that the EWMA times, crossing 30\,ms is partly by
+construction once flushes run; the non-trivial test is whether boundary
+handover executes before stall collapse. Moreover, write-volume gating
+starves the signal under low commit rates (10\,ms blindness; 500\,ms
+trial~3 stalling at 24 of 50 MemTable keys), and SSTable flush latency
+only proxies WAL fsync stalls when both share a physical device.
 
-\textbf{Localhost topology.} All experiments run on a single machine.
-The co-resident harness and the three nodes share CPU, cache, and I/O
-scheduler. Absolute latencies include this interference. The relative
-ordering of ON and OFF configurations was consistent across the trials
-we ran, but three trials are not sufficient to establish statistical
-stability.
+\textbf{No recovery guarantee.} The mechanism provides fault avoidance,
+not recovery: once degradation clears, throughput does not automatically
+return to warmup levels within the 15\,s window tested.
 
-\textbf{Parameter specificity.} The results hold for a MemTable flush
-threshold of 50 keys, an EWMA smoothing factor of 0.3, and a tripwire
-threshold of 30\,ms. We have not systematically explored the sensitivity
-of the mechanism to these parameters. The threshold of 30\,ms in
-particular was chosen by inspection of the healthy-disk flush latency
-distribution and not by a formal calibration procedure.
+\textbf{Localhost topology.} Three nodes and the harness share one
+Linux host (CPU, cache, I/O scheduler), and three trials are too few
+for full statistical stability.
 
-\textbf{Signal correlation.} Flush latency measures the SSTable write
-path, not the WAL fsync path that directly determines Raft progress.
-We do not establish that SSTable flush latency is a reliable predictor
-of Raft-path delay under all workloads; we validate it only as a
-workload-local proxy under the fault model we inject.
+\textbf{Parameter specificity.} Results depend on a 50-key MemTable
+limit, EWMA $\alpha = 0.3$, and a 30\,ms threshold chosen by inspection
+rather than formal calibration.
 
-\textbf{Comparison against production systems.} The paper does not
-compare against etcd, TiKV, or CockroachDB on the same hardware. We
-cite those systems as motivation and as prior work, but we do not claim
-that our mechanism outperforms them in production deployments.
-
-\textbf{No formal proof.} We argue informally that the step-down
-preserves the term-monotonicity and vote-once-per-term invariants. We
-do not prove Raft safety for the modified transition, and we do not
-formally verify the atomic-flag boundary. A formal proof is future work.
+\textbf{No formal proof.} We argue informally that step-down preserves
+term monotonicity, vote-once-per-term, and log safety; a formal proof
+and atomic-boundary verification remain future work.
 
 \section{Related Work}
 
-\textbf{Consensus protocols.} Raft~\cite{raft} is one of several
-consensus algorithms. Paxos~\cite{lamport_paxos,lamport_part_time} and
-its production implementations~\cite{chandra_paxos_live} preceded Raft,
-and follow-up work has compared the two
-families~\cite{howard_refloated,howard_paxos_vs_raft}. Alternative
-designs reduce coordination cost in specific
-workloads~\cite{moraru_epaxos,mao_paxos_transparent}. Our work is
-protocol-agnostic; it targets the runtime behavior of a leader that is
-still elected but no longer healthy.
+\textbf{Consensus protocols.} Raft~\cite{raft} followed
+Paxos~\cite{lamport_paxos,lamport_part_time,chandra_paxos_live}, and
+subsequent studies compared both families~\cite{howard_refloated,
+howard_paxos_vs_raft} or reduced coordination
+cost~\cite{moraru_epaxos,mao_paxos_transparent}. Our work is
+protocol-agnostic and addresses a live leader whose storage degrades.
 
 \textbf{Leadership transfer.} The Raft dissertation~\cite{raft_dissertation}
-describes a target-directed transfer extension that identifies a target
-follower, catches up its log, and induces it to campaign via
-\texttt{TimeoutNow}. etcd's Raft implementation exposes this through
-\texttt{MsgTransferLeader}, and HashiCorp's Raft library exposes it
-through \texttt{LeadershipTransfer}~\cite{hashicorp_raft}. Our mechanism
-is deliberately simpler: it performs a local step-down and lets the
-ordinary election protocol choose a successor.
+defines target-directed transfer via \texttt{TimeoutNow}, exposed by
+etcd's \texttt{MsgTransferLeader} and HashiCorp's
+\texttt{LeadershipTransfer}~\cite{hashicorp_raft}. Our mechanism instead
+performs a local step-down and relies on ordinary Raft elections.
 
-\textbf{Storage and consensus coupling.} etcd's operational guidance
-documents the disk-latency-to-leadership path and recommends monitoring
-\texttt{wal\_fsync\_duration\_seconds}~\cite{etcd_docs}. TiKV implements
-RocksDB write-stall flow control that throttles incoming requests
-before compaction pressure destabilizes the
-Raftstore~\cite{tikv_docs}. CockroachDB applies node-level admission
-control to prevent local resource overload from starving the liveness
-path~\cite{cockroachdb_taft}. These systems respond to storage pressure
-by throttling work. Our prototype instead responds by changing
-leadership eligibility.
+\textbf{Storage and consensus coupling.} etcd warns of disk-induced
+leadership loss and advises monitoring
+\texttt{wal\_fsync\_duration\_seconds}~\cite{etcd_docs}. CockroachDB
+applies node-level admission control~\cite{cockroachdb_taft}, and TiKV
+throttles writes under RocksDB compaction stalls~\cite{tikv_docs}.
+
+\textbf{TiKV slow-store eviction and fail-slow systems.} Beyond write
+throttling, TiKV~\cite{huang_tidb} computes a \texttt{SlowScore} from
+internal Raftstore latencies and reports it in store heartbeats to
+Placement Driver (PD), where \texttt{evict-slow-store-scheduler} and
+\texttt{evict-slow-trend-scheduler} evict leaders via
+\texttt{TransferLeader} with multi-store suppression
+guards~\cite{tikv_slow_store,tikv_pd_ctl}. Whereas TiKV is centralized
+and target-directed, our prototype is coordinator-free and uses
+node-local self-resignation via one atomic bit, trading cluster-wide
+awareness for minimal coupling. Related fail-slow work characterizes
+hardware slowdowns~\cite{gunawi_failslow}, isolates slow storage nodes via
+peer timeout comparison (IASO~\cite{panda_iaso}), and masks slow
+leaders via redundant replication (Copilots~\cite{ngo_copilots}).
 
 \textbf{LSM-tree design and compaction.} The LSM-tree~\cite{lsm}
-introduced the leveled compaction strategy underlying modern storage
-engines. RocksDB compaction and space amplification are studied
-in~\cite{dong_rocksdb}; production deployments are characterized
-in~\cite{matsunobu_myrocks,cao_rocksdb_workload}. Alternative compaction
-policies include bLSM~\cite{sears_blsm}, Monkey~\cite{dayan_monkey},
-Dostoevsky~\cite{dayan_dostoevsky}, and
-PebblesDB~\cite{raju_pebblesdb}. A comprehensive
-survey is available~\cite{luo_lsm_survey}. Our work does not propose a
-new compaction policy; it detects the effect of an existing policy's
-worst case and reacts at the consensus layer.
+underlies RocksDB~\cite{dong_rocksdb}; production workloads are studied
+in~\cite{matsunobu_myrocks,cao_rocksdb_workload}. Compaction designs
+include Monkey~\cite{dayan_monkey}, PebblesDB~\cite{raju_pebblesdb}, and
+those surveyed in~\cite{luo_lsm_survey}. We react to worst-case stalls
+at the consensus layer rather than modifying compaction.
 
 \textbf{Storage engines in production systems.} Bigtable~\cite{chang_bigtable},
-Dynamo~\cite{decandia_dynamo}, and
-Cassandra~\cite{lakshman_cassandra} established the use of LSM-based
-storage at scale. Modern systems combining consensus with LSM storage
-include Spanner~\cite{corbett_spanner}, TiDB~\cite{huang_tidb}, and
-CockroachDB~\cite{cockroachdb_taft}. All of these systems have some form
-of protection against resource overload, and none of them implement the
-proactive step-down mechanism we evaluate.
+Dynamo~\cite{decandia_dynamo}, and Cassandra~\cite{lakshman_cassandra}
+established LSM storage, while Spanner~\cite{corbett_spanner},
+TiDB~\cite{huang_tidb}, and CockroachDB~\cite{cockroachdb_taft} combine
+consensus with transactional storage.
 
-\textbf{Gray failures and failure detection.} The Gray Failure
-concept~\cite{gray_failures} describes components that are neither fully
-healthy nor fully failed. Classical failure
-detectors~\cite{chandra_toueg,das_phi} cannot distinguish degraded from
-healthy nodes. Production studies document the
-frequency~\cite{gunawi_bugs,gunawi_stop,alquraan_partition} and impact
-of these failures. Our tripwire is a domain-specific instance of the
-same idea: a component publishes a signal about its own health that a
-peer can act on.
+\textbf{Gray failures and failure detection.} Gray
+Failures~\cite{gray_failures} elude classical failure
+detectors~\cite{chandra_toueg,das_phi} and appear frequently in cloud
+outage studies~\cite{gunawi_bugs,gunawi_stop,alquraan_partition}. Our
+tripwire surfaces component health across an internal boundary.
 
-\textbf{Tail latency and storage variability.} Tail latency in
-distributed storage systems has been
-characterized~\cite{dean_tail,li_tales_tail,hao_tail}, and the effect of
-storage-device variability has been studied
-extensively~\cite{narayanan_ssd}. Network-level anomalies documented by
-practitioners~\cite{bailis_network} compound these effects. Our tripwire
-targets the node-level variant of this problem.
-
-\textbf{Fault injection and testing.} The evaluation uses fault
-injection, a well-established technique in distributed systems
-testing~\cite{yuan_simple,alvaro_lineage}. Chaos-engineering experiments
-in production~\cite{alvaro_lineage} and automated analysis
-of concurrency bugs~\cite{leesatapornwongsa_taxdc} have demonstrated the
-value of injecting realistic failures. Our fault-injection harness
-follows the same methodology at prototype scale.
+\textbf{Tail latency and fault injection.} Single-node storage tail
+behavior~\cite{dean_tail,li_tales_tail,hao_tail,narayanan_ssd} and
+network anomalies~\cite{bailis_network} motivate fault-injection
+methodology~\cite{yuan_simple,alvaro_lineage,leesatapornwongsa_taxdc},
+which we apply at prototype scale.
 
 \section{Conclusion}
 
-We presented a mechanism by which an LSM-tree storage engine can signal
-its own degradation to a Raft consensus layer. The signal is an atomic
-flag set by the storage engine and consumed by the Raft tick thread,
-which performs a leader step-down under the same mutex that guards other
-Raft transitions. On a 3-node localhost cluster under injected fsync
-latency of 100--500\,ms, the mechanism preserves 15--40\% of warmup
-throughput where an identical cluster without it drops to 0.1--5\%. The
-tripwire fires 118--267\,ms before Raft's natural election timeout in
-every trial where it fires, and it fires in two of three trials at
-500\,ms. SIGKILL of the leader mid-compaction loses zero acknowledged
-writes across four independent trials.
-
-The result is a small, self-contained demonstration that an LSM storage
-health signal can be communicated to a Raft event loop through a
-single-bit atomic boundary, and that under controlled symmetric
-degradation this reduces the throughput cost of the fault. We do not
-claim a new consensus mechanism, a production performance improvement,
-or a recovery guarantee.
+We presented a feasibility pattern for storage-consensus coupling in
+which an LSM-tree storage engine publishes a one-bit atomic health
+signal consumed by the Raft tick thread to trigger a leader step-down
+under the consensus mutex. Under asymmetric, leader-localized injected
+fsync latency of 100--500\,ms on a 3-node localhost cluster, the
+tripwire converts an unresponsive commit stall into a proactive
+handover and preserves 15--40\% of warmup throughput where an unmodified
+cluster drops to 0.1--5\%, firing in two of three trials at 500\,ms;
+SIGKILL mid-compaction loses zero acknowledged writes across four
+trials. We do not claim a new consensus mechanism, superiority over
+centralized production schedulers, or a post-fault recovery guarantee.
 
 \begin{thebibliography}{00}
 
@@ -699,21 +683,10 @@ Endowment}, vol. 13, no. 12, pp. 3217--3230, 2020.
 C. Luo and M. J. Carey, ``LSM-based storage techniques: A survey,''
 \textit{The VLDB Journal}, vol. 29, no. 1, pp. 393--418, 2020.
 
-\bibitem{sears_blsm}
-R. Sears, S. P. Callaghan, and E. Brewer, ``bLSM: A general purpose log
-structured merge tree,'' in \textit{Proc. ACM SIGMOD Int. Conf.
-Management of Data}, 2012, pp. 217--228.
-
 \bibitem{dayan_monkey}
 N. Dayan, M. Athanassoulis, and S. Idreos, ``Monkey: Optimal navigable
 key-value store,'' in \textit{Proc. ACM SIGMOD Int. Conf. Management of
 Data}, 2017, pp. 79--94.
-
-\bibitem{dayan_dostoevsky}
-N. Dayan and S. Idreos, ``Dostoevsky: Better space-time trade-offs for
-LSM-tree based key-value stores via adaptive removal of superfluous
-merging,'' in \textit{Proc. ACM SIGMOD Int. Conf. Management of Data},
-2018, pp. 505--520.
 
 \bibitem{raju_pebblesdb}
 P. Raju, R. Kadekodi, V. Chidambaram, and I. Abraham, ``PebblesDB:
@@ -804,9 +777,30 @@ https://etcd.io/docs/
 TiKV Authors, ``TiKV Documentation: Raftstore and RocksDB Tuning,'' 2023.
 [Online]. Available: https://tikv.org/docs/
 
-\bibitem{cockroachdb_docs}
-CockroachDB Authors, ``CockroachDB Documentation: Admission Control,''
-2024. [Online]. Available: https://www.cockroachlabs.com/docs/
+\bibitem{tikv_slow_store}
+PingCAP, ``Best Practices for PD Scheduling,'' TiDB Documentation, 2024.
+[Online]. Available:
+https://docs.pingcap.com/tidb/stable/best-practices-for-pd-scheduling
+
+\bibitem{tikv_pd_ctl}
+PingCAP, ``PD Control User Guide,'' TiDB Documentation, 2024. [Online].
+Available: https://docs.pingcap.com/tidb/stable/pd-control
+
+\bibitem{gunawi_failslow}
+H. S. Gunawi et al., ``Fail-slow at scale: Evidence of hardware
+performance faults in large production systems,'' in \textit{Proc.
+USENIX Conf. File and Storage Technologies (FAST)}, 2018, pp. 1--14.
+
+\bibitem{panda_iaso}
+B. Panda, D. Srinivasan, H. Ke, K. Gupta, V. Khot, and H. S. Gunawi,
+``IASO: A fail-slow detection and mitigation framework for distributed
+storage services,'' in \textit{Proc. USENIX Annual Technical Conf.
+(ATC)}, 2019, pp. 47--62.
+
+\bibitem{ngo_copilots}
+K. Ngo, S. Sen, and W. Lloyd, ``Tolerating slowdowns in replicated state
+machines using copilots,'' in \textit{Proc. USENIX Symp. Operating
+Systems Design and Implementation (OSDI)}, 2020, pp. 583--598.
 
 \end{thebibliography}
 
