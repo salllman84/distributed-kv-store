@@ -402,8 +402,8 @@ warmup-denominator variance, not tripwire overhead. At 10\,ms, a
 sub-threshold 10\,ms fault \emph{is} injected into WAL fsync; the
 4-thread server pool caps in-flight writers at four, and each batch
 stalls until the next 50\,ms tick after \texttt{sendHeartbeats()}
-returns early before durability, bounding throughput to 81--103\,wps
-even though the tripwire never fires.}
+returns early before durability, bounding throughput to 0.19--0.26 of
+warmup even though the tripwire never fires.}
 \end{minipage}
 \end{table}
 
@@ -476,7 +476,9 @@ CockroachDB directly. Analytically, shortening Raft's election timeout
 cannot resolve this failure mode because the leader's 50\,ms heartbeat
 loop keeps resetting follower timers while local durability
 stalls---across all 24 OFF trials (including 250--500\,ms, above our
-150--300\,ms timeout), zero post-injection elections fired.
+150--300\,ms timeout), zero post-injection elections fired. That 0/24
+election count is what turns a slow leader into a stuck cluster: Raft
+neither detects the durability stall nor triggers failover on its own.
 \texttt{TimeoutNow} is a handoff primitive rather than a health detector:
 it would still need a storage signal, and it would trade our single
 atomic word for peer-health tracking and catch-up orchestration.
